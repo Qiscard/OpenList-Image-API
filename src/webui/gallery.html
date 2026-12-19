@@ -503,6 +503,19 @@ function captionFor(image){
 
 function escapeHtml(value){return value.replace(/[&<>"']/g,character=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[character]));}
 
+function safeUrl(value){
+  const text=String(value||'').trim();
+  if(!text) return '';
+  if(text.startsWith('/')&&!text.startsWith('//')) return text;
+  return /^https?:\/\//i.test(text)?text:'';
+}
+
+function canCategorize(){
+  if(!taggingConfig||!taggingConfig.enabled) return false;
+  if(taggingConfig.scope==='token') return !!maintenanceAccessToken;
+  return !!taggingConfig.anonymous_categories||!!maintenanceAccessToken;
+}
+
 function renderMarkdown(value){
   return escapeHtml(value).replace(/&lt;font\s+color=(?:&quot;|&#39;)?(#[0-9a-f]{3,8}|[a-z]+)(?:&quot;|&#39;)?\s*&gt;/gi,'<span style="color:$1">').replace(/&lt;\/font&gt;/gi,'</span>').replace(/```([\s\S]*?)```/g,'<pre><code>$1</code></pre>').replace(/^#### (.*)$/gm,'<h4>$1</h4>').replace(/^### (.*)$/gm,'<h3>$1</h3>').replace(/^## (.*)$/gm,'<h2>$1</h2>').replace(/^# (.*)$/gm,'<h1>$1</h1>').replace(/`([^`]+)`/g,'<code>$1</code>').replace(/\*\*([^*]+)\*\*/g,'<strong>$1</strong>').replace(/\*([^*]+)\*/g,'<em>$1</em>').replace(/!\[([^\]]*)\]\((https?:\/\/[^\s)]+)\)/g,'<img src="$2" alt="$1" loading="lazy" referrerpolicy="no-referrer">').replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,'<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>').replace(/\n\n/g,'</p><p>').replace(/\n/g,'<br>');
 }
@@ -571,10 +584,12 @@ function fillContactCards(grid){
   grid.replaceChildren(...entries.map(entry=>{
     const card=document.createElement(entry.url?'a':'div');
     card.className='contact-card';
-    if(entry.url){card.href=entry.url;card.target='_blank';card.rel='noopener noreferrer';}
-    if(entry.image){
+    const safeEntryUrl=safeUrl(entry.url);
+    if(safeEntryUrl){card.href=safeEntryUrl;card.target='_blank';card.rel='noopener noreferrer';}
+    const safeEntryImage=safeUrl(entry.image);
+    if(safeEntryImage){
       const img=document.createElement('img');
-      img.src=entry.image;
+      img.src=safeEntryImage;
       img.alt=entry.label;
       img.loading='lazy';
       img.referrerPolicy='no-referrer';
@@ -827,9 +842,12 @@ async function downloadImage(){
   if(!activeImage.url||Date.now()-(activeImage._resolvedAt||0)>URL_REFRESH_AGE_MS){
     await refreshImageUrl(activeImage,false,false);
   }
+  const targetUrl=safeUrl(activeImage.url)||safeUrl('/download?path='+encodeURIComponent(activeImage.path||''));
+  if(!targetUrl) throw new Error('图片地址无效');
   const link=document.createElement('a');
-  link.href=activeImage.url;
+  link.href=targetUrl;
   link.download=imageName(activeImage.path)||'';
+  link.rel='noopener';
   link.click();
 }
 
@@ -1044,7 +1062,7 @@ function createCard(image,eager=false){
     like.innerHTML='❤ <span class="tag-vote-count">'+(image.tags.likes||0)+'</span>';
     like.onclick=(e)=>{e.stopPropagation();handleTagVote(image.path,'like',like,e);};
     tags.append(like);
-    if(taggingConfig.categories&&taggingConfig.categories.length){
+    if(canCategorize()&&taggingConfig.categories&&taggingConfig.categories.length){
       taggingConfig.categories.forEach(cat=>{
         const btn=document.createElement('button');
         btn.className='tag-category';
@@ -1058,7 +1076,7 @@ function createCard(image,eager=false){
         tags.append(btn);
       });
     }
-    if(taggingConfig.trash_tag){
+    if(canCategorize()&&taggingConfig.trash_tag){
       const trash=document.createElement('button');
       trash.className='tag-category tag-trash';
       trash.type='button';
@@ -1454,26 +1472,6 @@ function renderTagBar(){
     };
     bar.append(chip);
   });
-  if(taggingConfig.trash_tag){
-    const chip=document.createElement('button');
-    chip.className='tag-chip';
-    chip.type='button';
-    chip.textContent='🗑️';
-    chip.title=taggingConfig.trash_tag;
-    chip.setAttribute('aria-label',taggingConfig.trash_tag);
-    const count=tagCategoriesCache.categories&&tagCategoriesCache.categories[taggingConfig.trash_tag];
-    if(count){const c=document.createElement('span');c.className='tag-chip-count';c.textContent='('+count+')';chip.append(c);}
-    const active=activeTagFilters.includes(taggingConfig.trash_tag);
-    chip.classList.toggle('active',active);
-    chip.setAttribute('aria-pressed',String(active));
-    chip.onclick=()=>{
-      const idx=activeTagFilters.indexOf(taggingConfig.trash_tag);
-      if(idx>=0)activeTagFilters.splice(idx,1);else activeTagFilters.push(taggingConfig.trash_tag);
-      renderTagBar();
-      render().catch(showError);
-    };
-    bar.append(chip);
-  }
   if(activeTagFilters.length){
     const clear=document.createElement('button');
     clear.className='tag-clear';
@@ -1989,7 +1987,7 @@ document.querySelector('#menu-refresh').onclick=()=>{closeHeaderMenu();render({k
 document.querySelector('#menu-settings').onclick=()=>{closeHeaderMenu();openPreferences();};
 document.querySelector('#menu-announcement').onclick=()=>{closeHeaderMenu();showAnnouncement(true);};
 if(menuContact) menuContact.onclick=()=>{closeHeaderMenu();openContact();};
-document.querySelector('#maintenance-unlock').onclick=async()=>{const token=maintenanceToken.value.trim();if(!token){maintenanceMessage.textContent='请输入管理密钥。';return;}maintenanceMessage.textContent='正在验证…';const response=await fetch('/api/admin/config',{headers:{'X-OpenList-Admin-Token':token},cache:'no-store'});if(!response.ok){maintenanceMessage.textContent='管理密钥无效。';return;}maintenanceAccessToken=token;maintenanceMessage.textContent='';render().catch(showError);};
+document.querySelector('#maintenance-unlock').onclick=async()=>{const token=maintenanceToken.value.trim();if(!token){maintenanceMessage.textContent='请输入管理密钥。';return;}maintenanceMessage.textContent='正在验证…';try{const response=await fetch('/api/admin/config',{headers:{'X-OpenList-Admin-Token':token},cache:'no-store'});if(!response.ok){maintenanceMessage.textContent='管理密钥无效。';return;}maintenanceAccessToken=token;maintenanceToken.value='';maintenanceMessage.textContent='';render().catch(showError);}catch(error){maintenanceMessage.textContent='验证失败，请稍后重试。';}};
 lightboxDownload.onclick=()=>downloadImage().catch(showError);
 document.querySelector('#preferences-save').onclick=()=>{
   const previous={view_layout:settings.view_layout,slideshow_interval:settings.slideshow_interval,mobile_waterfall_columns:settings.mobile_waterfall_columns,caption_mode:settings.caption_mode,show_tags_enabled:settings.show_tags_enabled,filter_mode:settings.filter_mode,preview_quality:settings.preview_quality,lightbox_quality:settings.lightbox_quality};

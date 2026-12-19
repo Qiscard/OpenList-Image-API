@@ -1175,5 +1175,50 @@ class SharedImageChainTests(unittest.TestCase):
             application.url_executor.shutdown(wait=True)
 
 
+
+
+class ClientIpResolutionTests(unittest.TestCase):
+    def test_untrusted_peer_cannot_spoof_forwarded_headers(self) -> None:
+        from openlist_image_api import resolve_client_ip
+        config = validate_config({})
+        headers = {"CF-Connecting-IP": "1.2.3.4", "X-Forwarded-For": "5.6.7.8"}
+        self.assertEqual(resolve_client_ip("9.9.9.9", headers, config), "9.9.9.9")
+
+    def test_trusted_proxy_honours_forwarding_headers(self) -> None:
+        from openlist_image_api import resolve_client_ip
+        config = validate_config({"trusted_proxies": ["162.251.92.20"]})
+        self.assertEqual(resolve_client_ip("162.251.92.20", {"CF-Connecting-IP": "1.2.3.4"}, config), "1.2.3.4")
+        self.assertEqual(
+            resolve_client_ip("162.251.92.20", {"X-Forwarded-For": "10.0.0.1, 1.2.3.4"}, config),
+            "1.2.3.4",
+        )
+
+    def test_trusted_proxy_cidr_and_invalid_headers(self) -> None:
+        from openlist_image_api import resolve_client_ip
+        config = validate_config({"trusted_proxies": ["162.251.92.0/24"]})
+        self.assertEqual(resolve_client_ip("162.251.92.20", {"X-Real-IP": "203.0.113.7"}, config), "203.0.113.7")
+        self.assertEqual(resolve_client_ip("162.251.92.20", {"CF-Connecting-IP": "not-an-ip"}, config), "162.251.92.20")
+
+
+class RateLimiterTests(unittest.TestCase):
+    def test_failure_limiter_blocks_after_limit_and_resets(self) -> None:
+        from openlist_image_api import FailureLimiter
+        limiter = FailureLimiter(2, 60)
+        limiter.record_failure("1.1.1.1")
+        limiter.record_failure("1.1.1.1")
+        self.assertGreater(limiter.retry_after("1.1.1.1"), 0)
+        self.assertEqual(limiter.retry_after("2.2.2.2"), 0)
+        limiter.reset("1.1.1.1")
+        self.assertEqual(limiter.retry_after("1.1.1.1"), 0)
+
+    def test_sliding_window_limiter(self) -> None:
+        from openlist_image_api import SlidingWindowLimiter
+        limiter = SlidingWindowLimiter(3, 60)
+        for _ in range(3):
+            self.assertEqual(limiter.check("1.1.1.1"), 0)
+        self.assertGreater(limiter.check("1.1.1.1"), 0)
+        self.assertEqual(limiter.check("2.2.2.2"), 0)
+
+
 if __name__ == "__main__":
     unittest.main()

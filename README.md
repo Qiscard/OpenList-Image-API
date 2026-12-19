@@ -135,7 +135,7 @@ OpenList 镜像测速候选：
 | `GET /api/images/random` | 获取随机图片元数据；维护模式下需要管理令牌。 |
 | `GET /api/download-url?path=…&fresh=1` | 获取一张已索引图片的签名 URL；`preview=1` 时只获取缩略图且 `url` 为空；维护模式下需要管理令牌。 |
 | `POST /api/download-url` | 批量获取最多 50 张已索引图片的签名 URL 或缩略图；`preview:true` 只返回缩略图，未索引、超时或解析失败项返回独立错误。 |
-| `GET /download?path=…` | 服务端代理一张已索引原图并返回附件；维护模式下需要管理令牌。 |
+| `GET /download?path=…` | 服务端代理一张已索引原图并返回附件；维护模式下需要管理令牌；按客户端 IP 限流。 |
 | `GET /random` | 302 跳转到一张随机图片的签名 URL；维护模式下需要管理令牌。 |
 | `GET /api/tagging/stats?paths=…` | 批量读取最多 50 个路径的标签统计。 |
 | `GET /api/tagging/categories` | 获取分类标签计数。 |

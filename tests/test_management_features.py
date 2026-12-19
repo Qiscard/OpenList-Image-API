@@ -79,6 +79,7 @@ class AdminConfigurationTests(unittest.TestCase):
                     "tagging_scope",
                     "tagging_categories",
                     "tagging_allow_custom",
+                    "tagging_anonymous_categories",
                     "tagging_sort_default",
                     "filter_enabled",
                     "log_level",
@@ -782,6 +783,133 @@ class InstallerTests(unittest.TestCase):
         self.assertIn("OPENLIST_IMAGE_API_BOOTSTRAPPED", installer)
         self.assertNotIn("res.oplist.org", installer)
         self.assertNotRegex(installer, r"\bdocker(?:-compose)?\s+(?:run|start|stop|rm|ps|pull|compose)\b")
+
+
+
+
+class DeviceStorageMigrationTests(unittest.TestCase):
+    def _make_app(self, temporary: str) -> Application:
+        config_path = Path(temporary) / "config.json"
+        config = validate_config({})
+        config["state_dir"] = temporary
+        config["admin_token_file"] = str(Path(temporary) / "admin.token")
+        config_path.write_text(json.dumps(config), encoding="utf-8")
+        return Application(config_path)
+
+    def test_legacy_device_files_migrate_to_shared_pool(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self._make_app(temporary)
+            devices = Path(temporary) / "devices"
+            devices.mkdir(parents=True, exist_ok=True)
+            legacy_seen = [f"/gallery/{index}.jpg" for index in range(40)]
+            for digest, cursor in (("aaaa1111aaaa1111", 20), ("bbbb2222bbbb2222", 35)):
+                (devices / f"{digest}.json").write_text(
+                    json.dumps({"cursor": cursor, "seen": legacy_seen}), encoding="utf-8"
+                )
+            restarted = self._make_app(temporary)
+            restarted._device_state("device-legacy-aaaa")
+            self.assertEqual(len(restarted._seen_pool_obj or {}), 40)
+            self.assertEqual(restarted._frontier_cursor, 35)
+            self.assertTrue(restarted.seen_pool_path.exists())
+            migrated = json.loads((devices / "aaaa1111aaaa1111.json").read_text(encoding="utf-8"))
+            self.assertEqual(set(migrated.keys()), {"cursor", "updated_at"})
+            self.assertNotIn("seen", migrated)
+            restarted.url_executor.shutdown(wait=True)
+            app.url_executor.shutdown(wait=True)
+
+    def test_pool_survives_restart_without_device_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = self._make_app(temporary)
+            images = [{"path": f"/gallery/{index}.jpg", "size": index} for index in range(30)]
+            app.repository.save({"images": images, "directories": ["/gallery"], "directory_count": 1, "generated_at": 1, "errors": []})
+            first, _info = app.device_images("device-pool-1111", 5)
+            app._flush_devices()
+            restarted = self._make_app(temporary)
+            self.assertEqual(len(restarted._load_persisted_pool() or {}), 5)
+            second, _info2 = restarted.device_images("device-pool-1111", 5)
+            first_paths = {image["path"] for image in first}
+            for image in second:
+                self.assertNotIn(image["path"], first_paths)
+            restarted.url_executor.shutdown(wait=True)
+            app.url_executor.shutdown(wait=True)
+
+
+class SecurityHardeningTests(unittest.TestCase):
+    def _serve(self, application):
+        server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(application))
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server
+
+    def test_security_headers_present(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            app = DeviceStorageMigrationTests()._make_app(temporary)
+            server = self._serve(app)
+            try:
+                with urlopen(f"http://127.0.0.1:{server.server_port}/health") as response:
+                    self.assertEqual(response.headers.get("X-Content-Type-Options"), "nosniff")
+                    self.assertIn("frame-ancestors 'none'", response.headers.get("Content-Security-Policy", ""))
+                    self.assertEqual(response.headers.get("X-Frame-Options"), "DENY")
+            finally:
+                server.shutdown()
+                server.server_close()
+                app.url_executor.shutdown(wait=True)
+
+    def test_anonymous_categories_blocked_by_default(self) -> None:
+        class FakeTags:
+            def set_category(self, path, category, value):
+                return {"likes": 0, "dislikes": 0, "categories": [category]}
+
+        class FakeApplication:
+            config = {"maintenance_enabled": False, "tagging_enabled": True, "tagging_scope": "anonymous",
+                      "tagging_categories": ["review"], "tagging_anonymous_categories": False, "trusted_proxies": []}
+            TRASH_TAG = "trash"
+            tags = FakeTags()
+            vote_limiter = None
+
+            def is_admin(self, supplied_token):
+                return False
+
+            def indexed_image(self, path):
+                return {"path": path, "size": 1}
+
+            def voter_id(self, ip, user_agent, admin_token):
+                return "voter"
+
+        server = self._serve(FakeApplication())
+        try:
+            body = json.dumps({"path": "/gallery/a.jpg", "type": "category", "category": "review", "value": True}).encode("utf-8")
+            request = Request(f"http://127.0.0.1:{server.server_port}/api/tagging/vote", data=body,
+                              headers={"Content-Type": "application/json"}, method="POST")
+            with self.assertRaises(HTTPError) as error:
+                urlopen(request)
+            self.assertEqual(error.exception.code, 403)
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    def test_admin_failures_are_throttled(self) -> None:
+        from openlist_image_api import FailureLimiter
+        with tempfile.TemporaryDirectory() as temporary:
+            app = DeviceStorageMigrationTests()._make_app(temporary)
+            app.admin_failures = FailureLimiter(2, 60)
+            server = self._serve(app)
+            try:
+                def call():
+                    request = Request(f"http://127.0.0.1:{server.server_port}/api/admin/config",
+                                      headers={"X-OpenList-Admin-Token": "wrong"})
+                    try:
+                        urlopen(request)
+                        return 200
+                    except HTTPError as error:
+                        return error.code
+                self.assertEqual(call(), 401)
+                self.assertEqual(call(), 401)
+                self.assertEqual(call(), 429)
+            finally:
+                server.shutdown()
+                server.server_close()
+                app.url_executor.shutdown(wait=True)
 
 
 if __name__ == "__main__":

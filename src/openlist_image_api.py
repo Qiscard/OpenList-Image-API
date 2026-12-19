@@ -68,6 +68,8 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "filter_enabled": True,
     "log_level": "INFO",
     "admin_token_file": "/etc/openlist-image-api/admin.token",
+    "trusted_proxies": [],
+    "tagging_anonymous_categories": False,
 }
 ALLOWED_LAYOUTS = {"single", "grid", "waterfall"}
 ALLOWED_DELIVERY = {"preview", "download"}
@@ -110,8 +112,28 @@ DEVICE_PREFERENCE_DEFAULTS: dict[str, Any] = {
 
 
 DEVICE_SEEN_LIMIT = 60000
-MIN_ADMIN_TOKEN_LENGTH = 8
+DEVICE_KEY_LIMIT = 2000
+MIN_ADMIN_TOKEN_LENGTH = 16
 ADMIN_TOKEN_CHANGE_SUFFIX = ".change-required"
+# Sliding-window limits. The deployment sits behind a reverse proxy, so keys
+# are derived from the client address resolved by resolve_client_ip().
+ADMIN_FAILURE_LIMIT = 5
+ADMIN_FAILURE_WINDOW_SECONDS = 15 * 60
+VOTE_LIMIT = 30
+VOTE_WINDOW_SECONDS = 60
+DOWNLOAD_LIMIT = 10
+DOWNLOAD_WINDOW_SECONDS = 60
+DOWNLOAD_GLOBAL_CONCURRENCY = 4
+DEVICE_KEY_LIMIT_PER_IP = 20
+DEVICE_KEY_WINDOW_SECONDS = 60 * 60
+HTTP_HANDLER_TIMEOUT_SECONDS = 30
+SECURITY_HEADERS = {
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "X-Frame-Options": "DENY",
+    "Content-Security-Policy": "frame-ancestors 'none'; base-uri 'self'; object-src 'none'",
+}
+APP_VERSION = "0.0.0"
 
 
 def admin_token_change_marker(config: dict[str, Any]) -> Path:
@@ -238,6 +260,13 @@ def validate_config(candidate: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("tagging_enabled must be a boolean")
     if config["tagging_scope"] not in {"disabled", "anonymous", "token"}:
         raise ValueError("tagging_scope must be disabled, anonymous or token")
+    if not isinstance(config["tagging_anonymous_categories"], bool):
+        raise ValueError("tagging_anonymous_categories must be a boolean")
+    if not isinstance(config["trusted_proxies"], list):
+        raise ValueError("trusted_proxies must be a list")
+    config["trusted_proxies"] = [str(entry).strip() for entry in config["trusted_proxies"] if str(entry).strip()]
+    if len(config["trusted_proxies"]) > 32:
+        raise ValueError("trusted_proxies is too long (max 32)")
     if not isinstance(config["tagging_categories"], list):
         raise ValueError("tagging_categories must be a list")
     config["tagging_categories"] = [str(c).strip() for c in config["tagging_categories"] if str(c).strip()]
@@ -341,6 +370,173 @@ def write_secret(path: Path, value: str) -> None:
 def admin_token_from_headers(headers: Any) -> str | None:
     token = headers.get("X-OpenList-Admin-Token") or headers.get("X-Admin-Token")
     return token if isinstance(token, str) and token else None
+
+
+def read_app_version() -> str:
+    """Read VERSION from the install directory (or the repo root in a checkout)."""
+    candidates = [Path(__file__).resolve().parent / "VERSION", Path(__file__).resolve().parents[1] / "VERSION"]
+    for candidate in candidates:
+        try:
+            value = candidate.read_text(encoding="utf-8").strip()
+        except OSError:
+            continue
+        if value:
+            return value
+    return APP_VERSION
+
+
+def _parse_ip(value: str) -> str | None:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    if text.startswith("["):
+        end = text.find("]")
+        if end != -1:
+            text = text[1:end]
+    elif text.count(":") == 1:
+        host, _, port = text.partition(":")
+        if port.isdigit():
+            text = host
+    try:
+        import ipaddress
+
+        return str(ipaddress.ip_address(text))
+    except ValueError:
+        return None
+
+
+def _trusted_proxy_list(config: dict[str, Any]) -> list[Any]:
+    import ipaddress
+
+    networks = []
+    for raw in config.get("trusted_proxies") or []:
+        try:
+            networks.append(ipaddress.ip_network(str(raw).strip(), strict=False))
+        except ValueError:
+            continue
+    return networks
+
+
+def resolve_client_ip(peer_ip: str, headers: Any, config: dict[str, Any]) -> str:
+    """Return the real visitor address behind a trusted reverse proxy.
+
+    Forwarding headers are only honoured when the direct peer is listed in
+    ``trusted_proxies`` (IP or CIDR); otherwise a client could spoof them.
+    """
+    peer = _parse_ip(peer_ip) or str(peer_ip or "").strip()
+    proxies = _trusted_proxy_list(config)
+    if not proxies:
+        return peer
+    try:
+        import ipaddress
+
+        peer_addr = ipaddress.ip_address(peer)
+    except ValueError:
+        return peer
+    if not any(peer_addr in network for network in proxies):
+        return peer
+    header_value = ""
+    for name in ("CF-Connecting-IP", "X-Real-IP"):
+        raw = headers.get(name) if hasattr(headers, "get") else None
+        candidate = _parse_ip(raw) if isinstance(raw, str) else None
+        if candidate:
+            header_value = candidate
+            break
+    if not header_value:
+        raw_forwarded = headers.get("X-Forwarded-For") if hasattr(headers, "get") else None
+        chain = [part.strip() for part in str(raw_forwarded or "").split(",") if part.strip()]
+        for item in reversed(chain):
+            candidate = _parse_ip(item)
+            if candidate is None:
+                continue
+            try:
+                address = ipaddress.ip_address(candidate)
+            except ValueError:
+                continue
+            if any(address in network for network in proxies):
+                continue
+            header_value = candidate
+            break
+    return header_value or peer
+
+
+class FailureLimiter:
+    """Sliding-window failure counter, used to throttle credential guessing."""
+
+    def __init__(self, limit: int, window_seconds: float, max_keys: int = 4096):
+        self.limit = max(1, int(limit))
+        self.window_seconds = float(window_seconds)
+        self.max_keys = max_keys
+        self._failures: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def _trim_unlocked(self, key: str, now: float) -> deque[float] | None:
+        values = self._failures.get(key)
+        if values is None:
+            return None
+        cutoff = now - self.window_seconds
+        while values and values[0] <= cutoff:
+            values.popleft()
+        if not values:
+            self._failures.pop(key, None)
+            return None
+        return values
+
+    def retry_after(self, key: str) -> int:
+        now = time.monotonic()
+        with self._lock:
+            values = self._trim_unlocked(key, now)
+            if values is None or len(values) < self.limit:
+                return 0
+            return max(1, int(values[0] + self.window_seconds - now))
+
+    def record_failure(self, key: str) -> None:
+        now = time.monotonic()
+        with self._lock:
+            if len(self._failures) >= self.max_keys:
+                stale = [name for name, values in self._failures.items() if not values or values[-1] <= now - self.window_seconds]
+                for name in stale:
+                    self._failures.pop(name, None)
+                if len(self._failures) >= self.max_keys:
+                    self._failures.pop(next(iter(self._failures)), None)
+            self._failures.setdefault(key, deque()).append(now)
+
+    def reset(self, key: str) -> None:
+        with self._lock:
+            self._failures.pop(key, None)
+
+
+class SlidingWindowLimiter:
+    """Sliding-window request limiter keyed by client address."""
+
+    def __init__(self, limit: int, window_seconds: float, max_keys: int = 4096):
+        self.limit = max(1, int(limit))
+        self.window_seconds = float(window_seconds)
+        self.max_keys = max_keys
+        self._hits: dict[str, deque[float]] = {}
+        self._lock = threading.Lock()
+
+    def check(self, key: str) -> int:
+        """Return 0 when the request is allowed, otherwise seconds to wait."""
+        now = time.monotonic()
+        with self._lock:
+            values = self._hits.get(key)
+            if values is not None:
+                cutoff = now - self.window_seconds
+                while values and values[0] <= cutoff:
+                    values.popleft()
+                if not values:
+                    self._hits.pop(key, None)
+                    values = None
+            if values is not None and len(values) >= self.limit:
+                return max(1, int(values[0] + self.window_seconds - now))
+            if values is None:
+                if len(self._hits) >= self.max_keys:
+                    self._hits.pop(next(iter(self._hits)), None)
+                values = deque()
+                self._hits[key] = values
+            values.append(now)
+            return 0
 
 
 class OpenListClient:
@@ -1420,6 +1616,13 @@ class Application:
         self.shared_chain = SharedImageChain()
         self.url_executor = ThreadPoolExecutor(max_workers=URL_RESOLVE_WORKERS, thread_name_prefix="openlist-url")
         self.device_dir = Path(self.config["state_dir"]) / "devices"
+        # Single shared seen pool for all device keys (persisted once, not per device).
+        self.seen_pool_path = Path(self.config["state_dir"]) / "seen-pool.json"
+        self.admin_failures = FailureLimiter(ADMIN_FAILURE_LIMIT, ADMIN_FAILURE_WINDOW_SECONDS)
+        self.vote_limiter = SlidingWindowLimiter(VOTE_LIMIT, VOTE_WINDOW_SECONDS)
+        self.download_limiter = SlidingWindowLimiter(DOWNLOAD_LIMIT, DOWNLOAD_WINDOW_SECONDS)
+        self.device_key_limiter = SlidingWindowLimiter(DEVICE_KEY_LIMIT_PER_IP, DEVICE_KEY_WINDOW_SECONDS)
+        self.download_slots = threading.BoundedSemaphore(DOWNLOAD_GLOBAL_CONCURRENCY)
         self._devices: dict[str, dict[str, Any]] = {}
         self._devices_lock = threading.Lock()
         self._device_dirty: set[str] = set()
@@ -1513,6 +1716,7 @@ class Application:
             "allow_custom": self.config["tagging_allow_custom"],
             "sort_default": self.config["tagging_sort_default"],
             "trash_tag": TRASH_TAG,
+            "anonymous_categories": self.config["tagging_anonymous_categories"],
         }
         return config
 
@@ -1544,6 +1748,7 @@ class Application:
             "tagging_scope": self.config["tagging_scope"],
             "tagging_categories": self.config["tagging_categories"],
             "tagging_allow_custom": self.config["tagging_allow_custom"],
+            "tagging_anonymous_categories": self.config["tagging_anonymous_categories"],
             "tagging_sort_default": self.config["tagging_sort_default"],
             "filter_enabled": self.config["filter_enabled"],
             "log_level": self.config["log_level"],
@@ -1573,6 +1778,7 @@ class Application:
             "tagging_scope",
             "tagging_categories",
             "tagging_allow_custom",
+            "tagging_anonymous_categories",
             "tagging_sort_default",
             "filter_enabled",
             "log_level",
@@ -1591,8 +1797,9 @@ class Application:
             return self.admin_config()
 
     def create_config_backup(self) -> bytes:
+        tags_payload = self.tags.load()
         backup = {
-            "schema_version": 3,
+            "schema_version": 4,
             "exported_at": int(time.time()),
             "config": {
                 "listen_port": self.config["listen_port"],
@@ -1620,12 +1827,14 @@ class Application:
                 "tagging_scope": self.config["tagging_scope"],
                 "tagging_categories": self.config["tagging_categories"],
                 "tagging_allow_custom": self.config["tagging_allow_custom"],
+                "tagging_anonymous_categories": self.config["tagging_anonymous_categories"],
                 "tagging_sort_default": self.config["tagging_sort_default"],
                 "filter_enabled": self.config["filter_enabled"],
                 "log_level": self.config["log_level"],
                 "url_cache_size": self.config["url_cache_size"],
                 "url_cache_ttl_seconds": self.config["url_cache_ttl_seconds"],
             },
+            "tags": {"schema_version": int(tags_payload.get("schema_version") or 1), "tags": tags_payload.get("tags") or {}},
         }
         output = io.BytesIO()
         with zipfile.ZipFile(output, "w", compression=zipfile.ZIP_DEFLATED) as archive:
@@ -1669,6 +1878,7 @@ class Application:
             "tagging_scope",
             "tagging_categories",
             "tagging_allow_custom",
+            "tagging_anonymous_categories",
             "tagging_sort_default",
             "filter_enabled",
             "log_level",
@@ -1676,7 +1886,17 @@ class Application:
         payload = {key: value for key, value in backup["config"].items() if key in allowed}
         if not payload:
             raise ValueError("backup has no restorable configuration")
-        return self.update_admin_config(payload)
+        result = self.update_admin_config(payload)
+        tags_backup = backup.get("tags")
+        if isinstance(tags_backup, dict) and isinstance(tags_backup.get("tags"), dict):
+            current = self.tags.load()
+            merged = dict(current.get("tags") or {})
+            for path, entry in tags_backup["tags"].items():
+                if isinstance(path, str) and isinstance(entry, dict):
+                    merged[path] = entry
+            current["tags"] = merged
+            self.tags.save(current)
+        return result
 
     def is_admin(self, supplied_token: str | None) -> bool:
         if not supplied_token:
@@ -1898,35 +2118,126 @@ class Application:
         stored = data.get("seen")
         if isinstance(stored, list):
             seen = {str(item): None for item in stored if isinstance(item, str) and item}
-        return {"cursor": max(0, int(data.get("cursor") or 0)), "seen": seen}
+        updated_at = data.get("updated_at")
+        return {
+            "cursor": max(0, int(data.get("cursor") or 0)),
+            "seen": seen,
+            "updated_at": float(updated_at) if isinstance(updated_at, (int, float)) else 0.0,
+        }
+
+    def _load_persisted_pool(self) -> dict[str, None] | None:
+        """Load the single shared seen pool written by the current format."""
+        try:
+            data = json.loads(self.seen_pool_path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        stored = data.get("seen")
+        if not isinstance(stored, list):
+            return None
+        return {str(item): None for item in stored if isinstance(item, str) and item}
+
+    def _save_pool(self, pool: dict[str, None]) -> None:
+        payload = {"version": 1, "updated_at": int(time.time()), "seen": list(pool)}
+        try:
+            atomic_write_json(self.seen_pool_path, payload, mode=0o600)
+        except OSError:
+            logging.warning("Unable to persist shared seen pool")
 
     def _load_device_universe(self) -> tuple[dict[str, None], int]:
-        """Rebuild the shared seen pool and the deepest cursor from device files.
+        """Load the shared seen pool and the deepest cursor.
 
-        Every device key reads and commits into one shared seen pool, so an
-        image path is served at most once per full cycle to any viewer. That
-        makes same-device repeats structurally impossible no matter how the
-        browser context changes (cleared storage, another profile, PWA vs
-        browser, an old key resuming behind the frontier), while different
-        devices still walk the same route and share URL caches.
+        New format: seen-pool.json holds the single shared pool, while each
+        devices/<digest>.json only stores ``{"cursor", "updated_at"}``.
+        Legacy format (per-device full copy of the pool) is migrated on first
+        load: the union of every device file's seen list becomes the pool and
+        each device file is rewritten with just its cursor. The migration is
+        idempotent and tolerant of partial failures.
         """
-        pool: dict[str, None] = {}
+        pool = self._load_persisted_pool()
         frontier = 0
         try:
             paths = sorted(self.device_dir.glob("*.json"))
         except OSError:
             paths = []
+        legacy_files: list[Path] = []
         for path in paths:
             data = self._load_device_file(device_key=None, path=path)
             if data is None:
                 continue
             frontier = max(frontier, int(data["cursor"]))
-            pool.update(data["seen"])
-        if len(pool) > DEVICE_SEEN_LIMIT:
-            excess = len(pool) - DEVICE_SEEN_LIMIT
-            for stale in list(pool.keys())[:excess]:
+            if data["seen"]:
+                legacy_files.append(path)
+                if pool is None:
+                    pool = data["seen"]
+                else:
+                    for item in data["seen"]:
+                        pool.setdefault(item, None)
+        if len(pool or {}) > DEVICE_SEEN_LIMIT:
+            trim_count = len(pool or {}) - DEVICE_SEEN_LIMIT
+            for stale in list((pool or {}).keys())[:trim_count]:
                 pool.pop(stale, None)
-        return pool, frontier
+        if legacy_files:
+            # Rewrite legacy device files as cursor-only, then persist the pool.
+            for path in legacy_files:
+                data = self._load_device_file(device_key=None, path=path)
+                if data is None:
+                    continue
+                try:
+                    atomic_write_json(
+                        path,
+                        {"cursor": int(data["cursor"]), "updated_at": data["updated_at"] or int(time.time())},
+                        mode=0o600,
+                    )
+                except OSError:
+                    logging.warning("Unable to migrate device progress file %s", path.name)
+            if pool is not None:
+                self._save_pool(pool)
+        elif pool is None and frontier:
+            pool = {}
+        return pool or {}, frontier
+
+    def _load_single_device(self, device_key: str) -> dict[str, Any] | None:
+        """Load one device's cursor from the device file (cursor-only format)."""
+        target = self._device_file(device_key)
+        if not target.is_file():
+            return None
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
+            return None
+        if not isinstance(data, dict):
+            return None
+        updated_at = data.get("updated_at")
+        return {
+            "cursor": max(0, int(data.get("cursor") or 0)),
+            "updated_at": float(updated_at) if isinstance(updated_at, (int, float)) else 0.0,
+        }
+
+    def _evict_old_devices(self) -> None:
+        """Keep the device directory bounded; oldest idle files are removed first."""
+        try:
+            entries = sorted(
+                self.device_dir.glob("*.json"),
+                key=lambda path: path.stat().st_mtime if path.exists() else 0.0,
+            )
+        except OSError:
+            return
+        excess = len(entries) - DEVICE_KEY_LIMIT
+        if excess <= 0:
+            return
+        active_paths = {self._device_file(key) for key in self._devices}
+        for path in entries:
+            if excess <= 0:
+                break
+            if path in active_paths:
+                continue
+            try:
+                path.unlink()
+                excess -= 1
+            except OSError:
+                continue
 
     def _device_state(self, device_key: str) -> dict[str, Any]:
         with self._devices_lock:
@@ -1936,7 +2247,7 @@ class Application:
                     pool, frontier = self._load_device_universe()
                     self._seen_pool_obj = pool
                     self._frontier_cursor = frontier
-                loaded = self._load_device_file(device_key)
+                loaded = self._load_single_device(device_key)
                 if loaded is not None:
                     cursor = loaded["cursor"]
                     self._frontier_cursor = max(self._frontier_cursor, cursor)
@@ -1966,14 +2277,22 @@ class Application:
         except OSError:
             return
         with self._seen_pool_lock:
-            seen_snapshot = list(self._seen_pool_obj) if self._seen_pool_obj else []
+            pool_snapshot = dict(self._seen_pool_obj) if self._seen_pool_obj else {}
+        if pool_snapshot:
+            self._save_pool(pool_snapshot)
+        now = int(time.time())
         for key in dirty:
             with self._devices_lock:
                 state = self._devices.get(key)
                 if state is None:
                     continue
-                payload = {"cursor": int(state["cursor"]), "seen": seen_snapshot}
-            atomic_write_json(self._device_file(key), payload, mode=0o600)
+                payload = {"cursor": int(state["cursor"]), "updated_at": now}
+            try:
+                atomic_write_json(self._device_file(key), payload, mode=0o600)
+            except OSError:
+                logging.warning("Unable to persist device progress for %s", key[:8])
+        with self._devices_lock:
+            self._evict_old_devices()
 
     def device_images(self, device_key: str, count: int, folder: str | None = None, min_size: int | None = None, max_size: int | None = None, tags: list[str] | None = None, filter_mode: str = "union", peek: bool = False) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
         """Walk the shared shuffled sequence for one device, skipping seen paths.
@@ -2340,18 +2659,57 @@ def admin_html() -> str:
 
 
 def make_handler(application: Application):
+    version = read_app_version()
+
     class Handler(BaseHTTPRequestHandler):
-        server_version = "OpenListImageAPI/1.4"
+        server_version = f"OpenListImageAPI/{version}"
+        sys_version = ""
         protocol_version = "HTTP/1.1"
+        timeout = HTTP_HANDLER_TIMEOUT_SECONDS
 
         def setup(self) -> None:
             super().setup()
-            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            try:
+                self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            except OSError:
+                pass
+
+        def client_ip(self) -> str:
+            config = getattr(application, "config", None) or {}
+            try:
+                return resolve_client_ip(self.client_address[0], self.headers, config)
+            except Exception:
+                return str(self.client_address[0])
+
+        def _limiter(self, name: str):
+            return getattr(application, name, None)
+
+        def _rate_limited(self, limiter, key: str) -> bool:
+            if limiter is None:
+                return False
+            retry_after = limiter.check(key)
+            if not retry_after:
+                return False
+            self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+            self.send_header("Retry-After", str(retry_after))
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            body = json_bytes({"error": "too many requests; try again later"})
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self._security_headers()
+            self.end_headers()
+            self.wfile.write(body)
+            return True
+
+        def _security_headers(self) -> None:
+            for name, value in SECURITY_HEADERS.items():
+                self.send_header(name, value)
 
         def _send_body(self, status: int, body: bytes, content_type: str, cache_control: str, etag: str | None = None) -> None:
             if etag and self.headers.get("If-None-Match", "").strip() == etag:
                 self.send_response(HTTPStatus.NOT_MODIFIED)
                 self.send_header("ETag", etag)
+                self._security_headers()
                 self.end_headers()
                 return
             compressed = "gzip" in self.headers.get("Accept-Encoding", "").lower() and len(body) >= 1024
@@ -2366,11 +2724,12 @@ def make_handler(application: Application):
                 self.send_header("ETag", etag)
             if compressed:
                 self.send_header("Content-Encoding", "gzip")
+            self._security_headers()
             try:
                 self.end_headers()
                 self.wfile.write(body)
             except (BrokenPipeError, ConnectionResetError):
-                logging.debug("client disconnected mid-response from %s", self.client_address[0])
+                logging.debug("client disconnected mid-response from %s", self.client_ip())
 
         def _send_json(self, status: int, payload: dict[str, Any]) -> None:
             self._send_body(status, json_bytes(payload), "application/json; charset=utf-8", "no-store")
@@ -2390,44 +2749,73 @@ def make_handler(application: Application):
             self.send_header("Content-Disposition", attachment_disposition(filename))
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
+            self._security_headers()
             self.end_headers()
             self.wfile.write(body)
 
         def _proxy_download(self, image: dict[str, Any]) -> None:
-            url = application.resolve_images([image])[0]["url"]
-            request = Request(url, headers={"User-Agent": self.server_version})
+            if self._rate_limited(self._limiter("download_limiter"), self.client_ip()):
+                return
+            slots = self._limiter("download_slots")
+            if slots is not None and not slots.acquire(timeout=30):
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "download capacity busy"})
+                return
             try:
-                upstream = urlopen(request, timeout=60)
-            except (HTTPError, URLError, TimeoutError) as error:
-                raise RuntimeError("unable to download image from OpenList") from error
-            with upstream:
-                filename = Path(str(image["path"])).name or "image"
-                content_length = upstream.headers.get("Content-Length")
-                self.send_response(HTTPStatus.OK)
-                self.send_header("Content-Type", upstream.headers.get("Content-Type", "application/octet-stream"))
-                self.send_header("Content-Disposition", attachment_disposition(filename))
-                self.send_header("Cache-Control", "no-store")
-                if content_length and content_length.isdigit():
-                    self.send_header("Content-Length", content_length)
-                else:
-                    self.send_header("Connection", "close")
-                    self.close_connection = True
-                self.end_headers()
+                url = application.resolve_images([image])[0]["url"]
+                request = Request(url, headers={"User-Agent": self.server_version})
                 try:
-                    while chunk := upstream.read(64 * 1024):
-                        self.wfile.write(chunk)
-                except (BrokenPipeError, ConnectionResetError):
-                    logging.info("Download client disconnected: %s", self.client_address[0])
+                    upstream = urlopen(request, timeout=60)
+                except (HTTPError, URLError, TimeoutError) as error:
+                    raise RuntimeError("unable to download image from OpenList") from error
+                with upstream:
+                    filename = Path(str(image["path"])).name or "image"
+                    content_length = upstream.headers.get("Content-Length")
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Type", upstream.headers.get("Content-Type", "application/octet-stream"))
+                    self.send_header("Content-Disposition", attachment_disposition(filename))
+                    self.send_header("Cache-Control", "no-store")
+                    if content_length and content_length.isdigit():
+                        self.send_header("Content-Length", content_length)
+                    else:
+                        self.send_header("Connection", "close")
+                        self.close_connection = True
+                    self._security_headers()
+                    self.end_headers()
+                    try:
+                        while chunk := upstream.read(64 * 1024):
+                            self.wfile.write(chunk)
+                    except (BrokenPipeError, ConnectionResetError):
+                        logging.info("Download client disconnected: %s", self.client_ip())
+            finally:
+                if slots is not None:
+                    slots.release()
 
         def _admin_required(self, allow_change_required: bool = False) -> bool:
+            ip = self.client_ip()
+            failures = self._limiter("admin_failures")
+            retry_after = failures.retry_after(ip) if failures is not None else 0
+            if retry_after:
+                self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+                self.send_header("Retry-After", str(retry_after))
+                self.send_header("Content-Type", "application/json; charset=utf-8")
+                payload = json_bytes({"error": "too many failed admin authentication attempts; try again later"})
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("Cache-Control", "no-store")
+                self._security_headers()
+                self.end_headers()
+                self.wfile.write(payload)
+                return False
             try:
                 allowed = application.is_admin(admin_token_from_headers(self.headers))
             except RuntimeError:
                 allowed = False
             if not allowed:
-                time.sleep(1.0)
+                if failures is not None:
+                    failures.record_failure(ip)
                 self._send_json(HTTPStatus.UNAUTHORIZED, {"error": "admin authentication required"})
                 return False
+            if failures is not None:
+                failures.reset(ip)
             if not allow_change_required and application.admin_token_must_change():
                 self._send_json(
                     HTTPStatus.FORBIDDEN,
@@ -2740,10 +3128,35 @@ def make_handler(application: Application):
                         return self._send_json(HTTPStatus.FORBIDDEN, {"error": "valid admin token required for token-scope tagging"})
                 normalized = normalize_directory(image_path)
                 application.indexed_image(normalized)
-                voter = application.voter_id(self.client_address[0], self.headers.get("User-Agent", ""), admin_token)
+                client_ip = self.client_ip()
+                voter_limiter = self._limiter("vote_limiter")
+                if voter_limiter is not None:
+                    retry_after = voter_limiter.check(client_ip)
+                    if retry_after:
+                        self.send_response(HTTPStatus.TOO_MANY_REQUESTS)
+                        self.send_header("Retry-After", str(retry_after))
+                        self.send_header("Content-Type", "application/json; charset=utf-8")
+                        body = json_bytes({"error": "too many votes; try again later"})
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Cache-Control", "no-store")
+                        self._security_headers()
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                voter = application.voter_id(client_ip, self.headers.get("User-Agent", ""), admin_token)
                 if not voter:
                     return self._send_json(HTTPStatus.FORBIDDEN, {"error": "unable to identify voter"})
                 if vote_type == "category":
+                    is_admin = False
+                    try:
+                        is_admin = bool(admin_token) and application.is_admin(admin_token)
+                    except RuntimeError:
+                        is_admin = False
+                    if scope == "anonymous" and not is_admin and not application.config.get("tagging_anonymous_categories"):
+                        return self._send_json(
+                            HTTPStatus.FORBIDDEN,
+                            {"error": "category tagging requires a valid admin token"},
+                        )
                     category = str(payload.get("category", "")).strip()
                     if not category:
                         return self._send_json(HTTPStatus.BAD_REQUEST, {"error": "category is required"})
@@ -2766,7 +3179,7 @@ def make_handler(application: Application):
                 return self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "internal server error"})
 
         def log_message(self, message: str, *args: object) -> None:
-            logging.info("%s %s", self.client_address[0], message % args)
+            logging.info("%s %s", self.client_ip(), message % args)
 
     return Handler
 
