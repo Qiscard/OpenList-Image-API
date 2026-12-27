@@ -92,6 +92,7 @@ create_default_config() {
   "grid_scale": 150,
   "url_cache_size": 4000,
   "url_cache_ttl_seconds": 7200,
+  "rate_limits_enabled": true,
   "admin_token_file": "${CONFIG_DIR}/admin.token"
 }
 EOF

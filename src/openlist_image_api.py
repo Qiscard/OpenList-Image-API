@@ -15,6 +15,7 @@ import random
 import re
 import secrets
 import socket
+import sqlite3
 import threading
 import time
 import zipfile
@@ -60,6 +61,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     "grid_scale": 150,
     "url_cache_size": 0,
     "url_cache_ttl_seconds": 7200,
+    "rate_limits_enabled": True,
     "tagging_enabled": False,
     "tagging_scope": "anonymous",
     "tagging_categories": [],
@@ -75,10 +77,18 @@ ALLOWED_LAYOUTS = {"single", "grid", "waterfall"}
 ALLOWED_DELIVERY = {"preview", "download"}
 ALLOWED_CAPTION_MODES = {"path", "name", "hidden"}
 MAX_REQUEST_BODY = 64 * 1024
-URL_RESOLVE_WORKERS = 6
+URL_RESOLVE_WORKERS = 12
 URL_RESOLVE_WAIT_SECONDS = 25
 # BaiduPhoto fs/get often needs 15-40s; short timeouts cancel OpenList upstream work.
 URL_RESOLVE_OPENLIST_TIMEOUT_SECONDS = 45
+# One fs/list row for a BaiduPhoto album already carries the signed (48h)
+# thumbnail URL for every file, so a single directory listing can warm the
+# preview cache for the whole album instead of one slow fs/get per image.
+ALBUM_LIST_TIMEOUT_SECONDS = 120
+ALBUM_LIST_PAGE_SIZE = 50000
+ALBUM_PREVIEW_TTL_SECONDS = 86400
+ALBUM_PREVIEW_FAILURE_BACKOFF_SECONDS = 120
+PREVIEW_PREWARM_SLEEP_SECONDS = 1800
 # A failed fs/get usually means the upstream driver is throttling; retrying in
 # that window only queues another 45s timeout on the same path.
 URL_NEGATIVE_CACHE_SECONDS = 60
@@ -87,15 +97,14 @@ URL_NEGATIVE_CACHE_SECONDS = 60
 # the cache TTL, and visitors must never receive a dead link twice.
 URL_STALE_SECONDS = 2700
 URL_REVALIDATE_PER_MINUTE = 12
-# fs/get is the only call that hits slow storage drivers (BaiduPhoto needs
-# 15-40s when hammered in parallel but ~1s serially); a small global cap keeps
-# concurrent gallery waves from collapsing the upstream into mass timeouts.
-URL_RESOLVE_GLOBAL_CONCURRENCY = 2
+# BaiduPhoto fs/get costs scale with album size (each call enumerates the whole
+# album). A handful of parallel calls is fine; the old cap of 2 made one slow
+# album starve every other visitor.
+URL_RESOLVE_GLOBAL_CONCURRENCY = 4
 _fs_get_semaphore = threading.BoundedSemaphore(URL_RESOLVE_GLOBAL_CONCURRENCY)
-# Background work (SWR revalidation, prefetch) takes the expensive upstream
-# path and must never occupy the foreground slots: it drips through its own
-# single slot while user-facing resolves keep the full shared quota.
-_BACKGROUND_FS_CONCURRENCY = 1
+# Background work (SWR revalidation, prefetch, album prewarm) never occupies
+# the foreground slots.
+_BACKGROUND_FS_CONCURRENCY = 2
 _background_fs_semaphore = threading.BoundedSemaphore(_BACKGROUND_FS_CONCURRENCY)
 INDEX_LIST_TIMEOUT_SECONDS = 60
 INDEX_LIST_PAGE_SIZE = 100
@@ -252,10 +261,12 @@ def validate_config(candidate: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("grid_gap must be between 0 and 48")
     if not isinstance(config["grid_scale"], int) or not 75 <= config["grid_scale"] <= 200:
         raise ValueError("grid_scale must be between 75 and 200")
-    if not isinstance(config["url_cache_size"], int) or not 0 <= config["url_cache_size"] <= 100000:
+    if not isinstance(config["url_cache_size"], int) or not 0 <= config["url_cache_size"] <= 300000:
         raise ValueError("invalid url_cache_size")
-    if not isinstance(config["url_cache_ttl_seconds"], int) or not 0 <= config["url_cache_ttl_seconds"] <= 7200:
+    if not isinstance(config["url_cache_ttl_seconds"], int) or not 0 <= config["url_cache_ttl_seconds"] <= 172800:
         raise ValueError("invalid url_cache_ttl_seconds")
+    if not isinstance(config["rate_limits_enabled"], bool):
+        raise ValueError("rate_limits_enabled must be a boolean")
     if not isinstance(config["tagging_enabled"], bool):
         raise ValueError("tagging_enabled must be a boolean")
     if config["tagging_scope"] not in {"disabled", "anonymous", "token"}:
@@ -648,6 +659,30 @@ class OpenListClient:
                 total = int(data.get("total") or len(entries))
             except (TypeError, ValueError) as error:
                 raise RuntimeError("OpenList returned invalid directory total") from error
+            if total <= len(entries) or not content:
+                return entries
+            page += 1
+
+    def list_album_entries(self, path: str, timeout: float = ALBUM_LIST_TIMEOUT_SECONDS) -> list[dict[str, Any]]:
+        """List every row of a directory in as few requests as the provider allows."""
+        page = 1
+        entries: list[dict[str, Any]] = []
+        while True:
+            data = self._post(
+                "/api/fs/list",
+                {"path": path, "password": "", "page": page, "per_page": ALBUM_LIST_PAGE_SIZE, "refresh": False},
+                timeout=timeout,
+                retries=0,
+                retry_throttled_only=True,
+            )
+            content = data.get("content") or []
+            if not isinstance(content, list):
+                raise RuntimeError("OpenList returned invalid directory content")
+            entries.extend(item for item in content if isinstance(item, dict))
+            try:
+                total = int(data.get("total") or len(entries))
+            except (TypeError, ValueError):
+                return entries
             if total <= len(entries) or not content:
                 return entries
             page += 1
@@ -1207,8 +1242,15 @@ class UrlCache:
         self._revalidate_window_start = 0.0
         self._revalidate_count = 0
         self._save_timer: threading.Timer | None = None
+        self._dirty: set[str] = set()
+        self._dirty_albums: set[str] = set()
+        self._albums: dict[str, float] = {}
+        self._store_ready = False
+        self._db_lock = threading.Lock()
         self.hits = 0
         self.misses = 0
+        if self.persist_path is not None and self.max_size:
+            self._open_store()
         self._load_persisted()
 
     def _cached_unlocked(self, path: str, count_hit: bool = True) -> tuple[str, str] | None:
@@ -1238,76 +1280,202 @@ class UrlCache:
     def cached_pair(self, path: str) -> tuple[str, str] | None:
         return self._cached(path)
 
-    def _load_persisted(self) -> None:
-        if not self.persist_path or not self.max_size or not self.persist_path.exists():
+    def _connect(self) -> sqlite3.Connection:
+        db = sqlite3.connect(str(self.persist_path), timeout=10)
+        db.execute("PRAGMA synchronous=NORMAL")
+        return db
+
+    def _open_store(self) -> None:
+        if self.persist_path is None:
             return
         try:
-            data = json.loads(self.persist_path.read_text(encoding="utf-8"))
+            self.persist_path.parent.mkdir(parents=True, exist_ok=True)
+            db = self._connect()
+            try:
+                db.execute(
+                    "CREATE TABLE IF NOT EXISTS entries ("
+                    "path TEXT PRIMARY KEY, saved_at REAL NOT NULL, "
+                    "url TEXT NOT NULL DEFAULT '', thumb TEXT NOT NULL DEFAULT '')"
+                )
+                db.execute("CREATE TABLE IF NOT EXISTS albums (directory TEXT PRIMARY KEY, saved_at REAL NOT NULL)")
+                db.execute("CREATE INDEX IF NOT EXISTS idx_entries_saved_at ON entries(saved_at)")
+                db.commit()
+            finally:
+                db.close()
+        except (sqlite3.Error, OSError):
+            logging.warning("Unable to open URL cache store %s", self.persist_path, exc_info=True)
+            self._store_ready = False
+            return
+        self._store_ready = True
+        self._import_legacy_json()
+
+    def _import_legacy_json(self) -> None:
+        """Import the old url_cache.json once, then rename it out of the way."""
+        if self.persist_path is None or self.persist_path.suffix == ".json" or not self._store_ready:
+            return
+        legacy = self.persist_path.with_suffix(".json")
+        if not legacy.is_file():
+            return
+        try:
+            data = json.loads(legacy.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return
         entries = data.get("entries") if isinstance(data, dict) else None
-        if not isinstance(entries, dict):
+        if not isinstance(entries, dict) or not entries:
             return
         now_wall = time.time()
-        now_mono = time.monotonic()
-        loaded: OrderedDict[str, tuple[float, str, str]] = OrderedDict()
+        rows = []
         for path, item in entries.items():
             if not isinstance(path, str) or not isinstance(item, list) or len(item) < 3:
                 continue
             saved_at, url, thumb = item[0], item[1], item[2]
             if not isinstance(saved_at, (int, float)) or not isinstance(url, str) or not isinstance(thumb, str):
                 continue
-            age = now_wall - float(saved_at)
-            if age < 0 or age >= self.ttl_seconds or not (url or thumb):
+            if not (url or thumb) or now_wall - float(saved_at) >= self.ttl_seconds:
                 continue
-            loaded[path] = (now_mono - age, url, thumb)
-            if len(loaded) >= self.max_size:
-                break
+            rows.append((path, float(saved_at), url, thumb))
+        try:
+            with self._db_lock:
+                db = self._connect()
+                try:
+                    if rows:
+                        db.executemany(
+                            "INSERT OR REPLACE INTO entries(path, saved_at, url, thumb) VALUES(?, ?, ?, ?)", rows
+                        )
+                        db.commit()
+                finally:
+                    db.close()
+        except sqlite3.Error:
+            return
+        try:
+            legacy.rename(legacy.with_name(legacy.name + ".migrated"))
+        except OSError:
+            pass
+
+    def _load_persisted(self) -> None:
+        if not self._store_ready or not self.max_size:
+            return
+        now_wall = time.time()
+        now_mono = time.monotonic()
+        cutoff = now_wall - self.ttl_seconds
+        album_cutoff = now_wall - ALBUM_PREVIEW_TTL_SECONDS
+        try:
+            with self._db_lock:
+                db = self._connect()
+                try:
+                    rows = db.execute(
+                        "SELECT path, saved_at, url, thumb FROM entries WHERE saved_at >= ? "
+                        "ORDER BY saved_at DESC LIMIT ?",
+                        (cutoff, self.max_size),
+                    ).fetchall()
+                    album_rows = db.execute(
+                        "SELECT directory, saved_at FROM albums WHERE saved_at >= ?", (album_cutoff,)
+                    ).fetchall()
+                finally:
+                    db.close()
+        except sqlite3.Error:
+            logging.warning("Unable to load URL cache store", exc_info=True)
+            return
+        loaded: OrderedDict[str, tuple[float, str, str]] = OrderedDict()
+        for path, saved_at, url, thumb in reversed(rows):
+            age = now_wall - float(saved_at)
+            if age < 0 or age >= self.ttl_seconds or not isinstance(url, str) or not isinstance(thumb, str):
+                continue
+            if not (url or thumb):
+                continue
+            loaded[str(path)] = (now_mono - age, url, thumb)
         if loaded:
             self._entries = loaded
+        for directory, saved_at in album_rows:
+            self._albums[str(directory)] = float(saved_at)
 
     def _mark_dirty(self) -> None:
-        if not self.persist_path or not self.max_size:
+        if not self._store_ready or not self.max_size:
             return
         with self._lock:
             if self._save_timer is not None:
                 self._save_timer.cancel()
-            timer = threading.Timer(1.5, self._flush)
+            timer = threading.Timer(2.0, self._flush)
             timer.daemon = True
             self._save_timer = timer
             timer.start()
 
     def _flush(self) -> None:
-        if not self.persist_path or not self.max_size or not self.persist_path.parent.exists():
+        if not self._store_ready or not self.max_size:
             return
         now_wall = time.time()
         now_mono = time.monotonic()
         with self._lock:
-            payload = {
-                "saved_at": int(now_wall),
-                "entries": {
-                    path: [now_wall - (now_mono - stamp), url, thumb]
-                    for path, (stamp, url, thumb) in self._entries.items()
-                    if now_mono - stamp < self.ttl_seconds and (url or thumb)
-                },
-            }
+            dirty = list(self._dirty)
+            self._dirty.clear()
+            dirty_albums = list(self._dirty_albums)
+            self._dirty_albums.clear()
+            album_rows = [(directory, self._albums.get(directory) or now_wall) for directory in dirty_albums]
+            rows = []
+            for path in dirty:
+                entry = self._entries.get(path)
+                if not entry:
+                    continue
+                stamp, url, thumb = entry
+                if now_mono - stamp < self.ttl_seconds and (url or thumb):
+                    rows.append((path, now_wall - (now_mono - stamp), url, thumb))
+        cutoff = now_wall - self.ttl_seconds
+        album_cutoff = now_wall - ALBUM_PREVIEW_TTL_SECONDS * 2
         try:
-            atomic_write_json(self.persist_path, payload)
-        except OSError:
-            logging.debug("unable to persist url cache")
+            with self._db_lock:
+                db = self._connect()
+                try:
+                    if rows:
+                        db.executemany(
+                            "INSERT OR REPLACE INTO entries(path, saved_at, url, thumb) VALUES(?, ?, ?, ?)", rows
+                        )
+                    if album_rows:
+                        db.executemany(
+                            "INSERT OR REPLACE INTO albums(directory, saved_at) VALUES(?, ?)", album_rows
+                        )
+                    db.execute("DELETE FROM entries WHERE saved_at < ?", (cutoff,))
+                    db.execute("DELETE FROM albums WHERE saved_at < ?", (album_cutoff,))
+                    db.commit()
+                finally:
+                    db.close()
+        except sqlite3.Error:
+            logging.debug("unable to persist url cache", exc_info=True)
 
     def remember(self, path: str, url: str = "", thumb: str = "") -> None:
-        if not self.max_size or not (url or thumb):
+        self.remember_many([(path, url, thumb)])
+
+    def remember_many(self, items: list[tuple[str, str, str]]) -> None:
+        if not self.max_size:
             return
+        changed = False
+        now = time.monotonic()
         with self._lock:
-            previous = self._entries.get(path)
-            if previous and time.monotonic() - previous[0] < self.ttl_seconds:
-                url = url or previous[1]
-                thumb = thumb or previous[2]
-            self._entries[path] = (time.monotonic(), url, thumb)
-            self._entries.move_to_end(path)
+            for path, url, thumb in items:
+                if not path or not (url or thumb):
+                    continue
+                previous = self._entries.get(path)
+                if previous and now - previous[0] < self.ttl_seconds:
+                    url = url or previous[1]
+                    thumb = thumb or previous[2]
+                self._entries[path] = (now, url, thumb)
+                self._entries.move_to_end(path)
+                self._dirty.add(path)
+                changed = True
             while len(self._entries) > self.max_size:
                 self._entries.popitem(last=False)
+        if changed:
+            self._mark_dirty()
+
+    def album_warmed_at(self, directory: str) -> float:
+        with self._lock:
+            return self._albums.get(directory, 0.0)
+
+    def mark_album_warmed(self, directory: str, saved_at: float | None = None) -> None:
+        if not self.max_size:
+            return
+        with self._lock:
+            self._albums[directory] = float(saved_at if saved_at is not None else time.time())
+            self._dirty_albums.add(directory)
         self._mark_dirty()
 
     def _maybe_revalidate(self, path: str, client: OpenListClient) -> None:
@@ -1404,6 +1572,7 @@ class UrlCache:
                         thumb = thumb or previous[2]
                     self._entries[path] = (time.monotonic(), url, thumb)
                     self._entries.move_to_end(path)
+                    self._dirty.add(path)
                     while len(self._entries) > self.max_size:
                         self._entries.popitem(last=False)
                 self._mark_dirty()
@@ -1465,6 +1634,7 @@ class UrlCache:
                     url = previous[1] if previous and time.monotonic() - previous[0] < self.ttl_seconds else ""
                     self._entries[path] = (time.monotonic(), url, thumb)
                     self._entries.move_to_end(path)
+                    self._dirty.add(path)
                     while len(self._entries) > self.max_size:
                         self._entries.popitem(last=False)
                 self._mark_dirty()
@@ -1610,6 +1780,7 @@ class Application:
     def __init__(self, config_path: Path):
         self.config_path = config_path
         self.config = load_config(config_path)
+        self.apply_log_level()
         self.repository = IndexRepository(Path(self.config["state_dir"]))
         self.tags = TagRepository(Path(self.config["state_dir"]))
         self.cache = self._make_url_cache()
@@ -1632,6 +1803,9 @@ class Application:
         self._frontier_cursor = 0
         self._prefetch_lock = threading.Lock()
         self._prefetch_busy = False
+        self._album_inflight: dict[str, threading.Event] = {}
+        self._album_inflight_lock = threading.Lock()
+        self._album_failures: dict[str, float] = {}
         self.config_lock = threading.Lock()
         self.refresh_lock = threading.Lock()
         self.refreshing = False
@@ -1650,8 +1824,108 @@ class Application:
         }
 
     def _make_url_cache(self) -> UrlCache:
-        persist = Path(self.config["state_dir"]) / "url_cache.json"
+        persist = Path(self.config["state_dir"]) / "url_cache.sqlite3"
         return UrlCache(self.config["url_cache_size"], self.config["url_cache_ttl_seconds"], persist)
+
+    @staticmethod
+    def _parent_directory(path: str) -> str:
+        return path.rsplit("/", 1)[0] or "/"
+
+    def _album_warmed_recently(self, directory: str, max_age: float = ALBUM_PREVIEW_TTL_SECONDS) -> bool:
+        return time.time() - self.cache.album_warmed_at(directory) < max_age
+
+    def ensure_album_previews(self, directory: str, client: OpenListClient, background: bool = False, max_age: float = ALBUM_PREVIEW_TTL_SECONDS) -> bool:
+        """Cache every thumbnail of one directory from a single fs/list call.
+
+        BaiduPhoto's fs/list rows already contain the signed thumbnail URL for
+        each file, while fs/get re-enumerates the whole album for every single
+        image. One listing therefore replaces hundreds of slow per-image
+        calls; directories that do not expose thumbs fall back to fs/get.
+        """
+        if not self.config.get("url_cache_size") or self._album_warmed_recently(directory, max_age):
+            return True
+        now = time.monotonic()
+        with self._album_inflight_lock:
+            event = self._album_inflight.get(directory)
+            if event is None:
+                failed_at = self._album_failures.get(directory)
+                if failed_at is not None and now - failed_at < ALBUM_PREVIEW_FAILURE_BACKOFF_SECONDS:
+                    return False
+                event = threading.Event()
+                self._album_inflight[directory] = event
+                leader = True
+            else:
+                leader = False
+        if not leader:
+            event.wait()
+            return self._album_warmed_recently(directory, max_age)
+        try:
+            semaphore = _background_fs_semaphore if background else _fs_get_semaphore
+            with semaphore:
+                entries = client.list_album_entries(directory)
+            items: list[tuple[str, str, str]] = []
+            for entry in entries:
+                if entry.get("is_dir"):
+                    continue
+                name = str(entry.get("name") or "")
+                if not name or "/" in name:
+                    continue
+                thumb = client._safe_thumb(entry.get("thumb"))
+                if thumb:
+                    items.append((join_virtual_path(directory, name), "", thumb))
+            if items:
+                self.cache.remember_many(items)
+            self.cache.mark_album_warmed(directory)
+            with self._album_inflight_lock:
+                self._album_failures.pop(directory, None)
+            logging.debug("cached %d preview thumbnails for %s", len(items), directory)
+            return True
+        except Exception as error:
+            with self._album_inflight_lock:
+                self._album_failures[directory] = time.monotonic()
+            logging.debug("album preview listing failed for %s: %s", directory, error)
+            return False
+        finally:
+            with self._album_inflight_lock:
+                if self._album_inflight.get(directory) is event:
+                    del self._album_inflight[directory]
+            event.set()
+
+    def _resolve_preview_with_album(self, path: str, client: OpenListClient, refresh: bool = False, background: bool = False) -> tuple[str, str]:
+        if not refresh and self.config.get("url_cache_size"):
+            directory = self._parent_directory(path)
+            if not self._album_warmed_recently(directory):
+                self.ensure_album_previews(directory, client, background=background)
+        if background:
+            return self.cache.resolve_preview(path, client, refresh=refresh, background=True)
+        return self.cache.resolve_preview(path, client, refresh=refresh)
+
+    def start_preview_prewarm(self) -> None:
+        """Keep album thumbnail maps warm so browsing never waits on the slow upstream."""
+        if not self.config.get("url_cache_size"):
+            return
+
+        def worker() -> None:
+            time.sleep(5)
+            while True:
+                try:
+                    index = self.repository.load()
+                    directories = sorted({
+                        self._parent_directory(str(image.get("path") or ""))
+                        for image in index.get("images", [])
+                        if image.get("path")
+                    })
+                    client = OpenListClient(self.config)
+                    for directory in directories:
+                        if self._album_warmed_recently(directory):
+                            continue
+                        self.ensure_album_previews(directory, client, background=True)
+                        time.sleep(0.1)
+                except Exception:
+                    logging.debug("preview prewarm cycle skipped", exc_info=True)
+                time.sleep(PREVIEW_PREWARM_SLEEP_SECONDS)
+
+        threading.Thread(target=worker, name="openlist-preview-prewarm", daemon=True).start()
 
     def reload_config(self) -> dict[str, Any]:
         previous_config = self.config
@@ -2469,7 +2743,7 @@ class Application:
             if image.get("_missing"):
                 return {"path": path, "error": "image is not in the current index"}
             try:
-                url, thumb = self.cache.resolve_preview(path, client, refresh=refresh)
+                url, thumb = self._resolve_preview_with_album(path, client, refresh=refresh)
             except Exception:
                 logging.warning("Failed to resolve preview URL for %s", path)
                 return {"path": path, "error": "unable to resolve image URL"}
@@ -2518,7 +2792,7 @@ class Application:
         def prefetch(path: str) -> None:
             try:
                 if preview:
-                    self.cache.resolve_preview(path, client, background=True)
+                    self._resolve_preview_with_album(path, client, background=True)
                 else:
                     self.cache.resolve(path, client, background=True)
             except Exception:
@@ -2754,7 +3028,7 @@ def make_handler(application: Application):
             self.wfile.write(body)
 
         def _proxy_download(self, image: dict[str, Any]) -> None:
-            if self._rate_limited(self._limiter("download_limiter"), self.client_ip()):
+            if application.config.get("rate_limits_enabled", True) and self._rate_limited(self._limiter("download_limiter"), self.client_ip()):
                 return
             slots = self._limiter("download_slots")
             if slots is not None and not slots.acquire(timeout=30):
@@ -3129,7 +3403,7 @@ def make_handler(application: Application):
                 normalized = normalize_directory(image_path)
                 application.indexed_image(normalized)
                 client_ip = self.client_ip()
-                voter_limiter = self._limiter("vote_limiter")
+                voter_limiter = self._limiter("vote_limiter") if application.config.get("rate_limits_enabled", True) else None
                 if voter_limiter is not None:
                     retry_after = voter_limiter.check(client_ip)
                     if retry_after:
@@ -3226,6 +3500,7 @@ def ensure_admin_token(config_path: Path) -> None:
 def command_serve(config_path: Path) -> None:
     ensure_admin_token(config_path)
     application = Application(config_path)
+    application.start_preview_prewarm()
     server = ConcurrentHTTPServer((application.config["listen_host"], application.config["listen_port"]), make_handler(application))
     logging.info("Listening on %s:%d", application.config["listen_host"], application.config["listen_port"])
     try:

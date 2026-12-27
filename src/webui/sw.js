@@ -11,7 +11,7 @@ self.addEventListener('fetch', event => {
   const url = new URL(request.url);
   if (url.origin !== location.origin) return;
   if (url.pathname.startsWith('/api/')) return;
-  if (request.mode === 'navigate' || url.pathname === '/' || url.pathname === '/gallery') {
+  if (url.pathname === '/' || url.pathname === '/gallery') {
     event.respondWith(fetch(request).then(response => {
       if (response.ok) { const copy = response.clone(); caches.open(SHELL_CACHE).then(cache => cache.put('/gallery', copy)); }
       return response;

@@ -22,6 +22,7 @@ from openlist_image_api import (  # noqa: E402
     build_index,
     IndexRepository,
     UrlCache,
+    URL_RESOLVE_GLOBAL_CONCURRENCY,
     is_loopback_openlist_url,
     normalize_directories,
     normalize_directory,
@@ -56,11 +57,15 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(defaults["url_cache_size"], 0)
         self.assertEqual(defaults["url_cache_ttl_seconds"], 7200)
         self.assertEqual(validate_config({"url_cache_size": 8000, "url_cache_ttl_seconds": 7200})["url_cache_size"], 8000)
-        self.assertEqual(validate_config({"url_cache_size": 100000})["url_cache_size"], 100000)
+        self.assertEqual(validate_config({"url_cache_size": 300000})["url_cache_size"], 300000)
+        self.assertEqual(validate_config({"url_cache_ttl_seconds": 172800})["url_cache_ttl_seconds"], 172800)
+        self.assertTrue(defaults["rate_limits_enabled"])
         with self.assertRaises(ValueError):
-            validate_config({"url_cache_size": 100001})
+            validate_config({"url_cache_size": 300001})
         with self.assertRaises(ValueError):
-            validate_config({"url_cache_ttl_seconds": 7201})
+            validate_config({"url_cache_ttl_seconds": 172801})
+        with self.assertRaises(ValueError):
+            validate_config({"rate_limits_enabled": "no"})
         self.assertEqual(validate_config({"listen_host": "0.0.0.0"})["listen_host"], "0.0.0.0")
         configured = validate_config({"caption_mode": "name", "grid_gap": 0, "grid_scale": 200})
         self.assertEqual(configured["caption_mode"], "name")
@@ -164,7 +169,7 @@ class OpenListClientResolveConcurrencyTests(unittest.TestCase):
                     worker.start()
                 for worker in workers:
                     worker.join()
-            self.assertLessEqual(state["peak"], 2)
+            self.assertLessEqual(state["peak"], URL_RESOLVE_GLOBAL_CONCURRENCY)
 
 
 class UrlCacheConcurrencyTests(unittest.TestCase):
@@ -221,6 +226,67 @@ class UrlCacheConcurrencyTests(unittest.TestCase):
             cache._flush()
             restored = UrlCache(8, 3600, persist)
             self.assertEqual(restored.cached_thumb("/gallery/a.jpg"), "https://example.invalid/thumb/a.jpg")
+
+    def test_url_cache_sqlite_migrates_legacy_json(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            legacy = root / "url_cache.json"
+            now = time.time()
+            legacy.write_text(
+                json.dumps({
+                    "saved_at": int(now),
+                    "entries": {
+                        "/gallery/a.jpg": [now, "", "https://example.invalid/thumb/a.jpg"],
+                        "/gallery/stale.jpg": [now - 9999, "", "https://example.invalid/thumb/stale.jpg"],
+                    },
+                }),
+                encoding="utf-8",
+            )
+            cache = UrlCache(8, 3600, root / "url_cache.sqlite3")
+            self.assertEqual(cache.cached_thumb("/gallery/a.jpg"), "https://example.invalid/thumb/a.jpg")
+            self.assertIsNone(cache.cached_thumb("/gallery/stale.jpg"))
+            self.assertTrue((root / "url_cache.sqlite3").exists())
+            self.assertTrue((root / "url_cache.json.migrated").exists())
+            self.assertFalse(legacy.exists())
+
+    def test_album_preview_listing_warms_cache_in_one_call(self) -> None:
+        class Client:
+            def __init__(self) -> None:
+                self.list_calls = 0
+                self.get_calls = 0
+
+            def list_album_entries(self, directory: str) -> list[dict[str, object]]:
+                self.list_calls += 1
+                self.listed = directory
+                return [
+                    {"name": "a.jpg", "is_dir": False, "thumb": "https://example.invalid/thumb/a.jpg"},
+                    {"name": "b.jpg", "is_dir": False, "thumb": {"bad": True}},
+                    {"name": "sub", "is_dir": True, "thumb": "https://example.invalid/dir.jpg"},
+                ]
+
+            def resolve_preview(self, path: str, refresh: bool = False, background: bool = False) -> tuple[str, str]:
+                self.get_calls += 1
+                raise AssertionError("album warm path should not fall back to fs/get")
+
+            _safe_thumb = staticmethod(OpenListClient._safe_thumb)
+
+        application = Application.__new__(Application)
+        application.config = {"url_cache_size": 100}
+        application.cache = UrlCache(100, 86400)
+        application._album_inflight = {}
+        application._album_inflight_lock = threading.Lock()
+        application._album_failures = {}
+        client = Client()
+        self.assertTrue(application.ensure_album_previews("/album", client))
+        self.assertEqual(client.list_calls, 1)
+        self.assertEqual(client.listed, "/album")
+        self.assertEqual(application.cache.cached_thumb("/album/a.jpg"), "https://example.invalid/thumb/a.jpg")
+        self.assertIsNone(application.cache.cached_thumb("/album/b.jpg"))
+        self.assertIsNone(application.cache.cached_thumb("/album/sub"))
+        self.assertGreater(application.cache.album_warmed_at("/album"), 0)
+        self.assertTrue(application.ensure_album_previews("/album", client))
+        self.assertEqual(client.list_calls, 1)
+        self.assertEqual(client.get_calls, 0)
 
     def test_preview_resolve_fills_missing_thumbnail_without_returning_original(self) -> None:
         class Client:

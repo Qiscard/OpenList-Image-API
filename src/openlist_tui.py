@@ -378,12 +378,14 @@ def cleanup_legacy_residuals() -> None:
 def cleanup_residuals_and_runtime_cache() -> None:
     require_root()
     cleanup_legacy_residuals()
-    cache_path: Path | None = None
+    cache_paths: list[Path] = []
     try:
-        cache_path = Path(read_config()["state_dir"]) / "url_cache.json"
+        state_dir = Path(read_config()["state_dir"])
+        for name in ("url_cache.json", "url_cache.sqlite3", "url_cache.sqlite3-wal", "url_cache.sqlite3-shm"):
+            cache_paths.append(state_dir / name)
     except (OSError, KeyError, TypeError, ValueError):
         pass
-    if cache_path is not None:
+    for cache_path in cache_paths:
         try:
             cache_path.unlink()
             print(f"已清理: {cache_path}")
@@ -450,7 +452,7 @@ def export_global_migration() -> Path:
     with tarfile.open(archive_path, "w:gz") as archive:
         if CONFIG_PATH.is_file():
             archive.add(CONFIG_PATH, arcname="config.json")
-        for name in ("index.json", "tags.json", "url_cache.json", "index.checkpoint.json"):
+        for name in ("index.json", "tags.json", "url_cache.json", "url_cache.sqlite3", "seen-pool.json", "index.checkpoint.json"):
             path = state_dir / name
             if path.is_file():
                 archive.add(path, arcname=name)

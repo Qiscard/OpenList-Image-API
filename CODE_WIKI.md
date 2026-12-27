@@ -112,7 +112,9 @@ systemd 启动命令：
 
 随机图片接口先返回索引元数据和已有缓存；未缓存项带 `needs_url: true`。浏览器随后立刻把卡片入列，并通过 `POST /api/download-url` 的 `preview:true` 在后台解析当前批次的缩略图，预览响应的 `url` 为空；批量失败或超时时退回最多 6 路并发的单图请求。灯箱和下载再按需解析原图签名 URL。
 
-服务端共享 6 个 URL 解析线程；OpenList `fs/get` 换链超时 45 秒。批量接口最多接收 50 个有效去重路径，并在 25 秒后为未完成项返回 `url resolve timed out`。超时后上游解析仍继续填缓存，不取消。未索引路径和上游失败按路径返回独立错误。一刻相册单图 `fs/get` 在生产环境常见 15–30 秒，过短客户端超时会把 OpenList 上游请求 cancel，表现为图库空白与大量 502。
+服务端共享 12 个 URL 解析线程，全局 `fs/get` 并发信号量 4，后台预取/预热信号量 2；OpenList `fs/get` 换链超时 45 秒。批量接口最多接收 50 个有效去重路径，并在 25 秒后为未完成项返回 `url resolve timed out`。超时后上游解析仍继续填缓存，不取消。未索引路径和上游失败按路径返回独立错误。一刻相册单图 `fs/get` 在生产环境常见 15–30 秒，过短客户端超时会把 OpenList 上游请求 cancel，表现为图库空白与大量 502。
+
+由于 BaiduPhoto 驱动每次 `fs/get` 都会遍历整个相册（`limit=1000` 逐页 `listfile` 直到 `HasNextPage=false`），单图换链成本与相册大小成正比（大相册可达 15–60 秒）。`Application.ensure_album_previews()` 以 `OpenListClient.list_album_entries()`（`POST /api/fs/list`，`per_page=50000`，超时 120 秒，不重试）一次取回目录内所有条目自带的签名 `thumb`，经 `UrlCache.remember_many()` 批量写入缓存并记录 `albums` 预热时间（`ALBUM_PREVIEW_TTL_SECONDS=86400`）；同一目录的并发预热由 `_album_inflight` 合并，失败目录退避 120 秒。`command_serve()` 启动 `start_preview_prewarm()` 后台线程，延迟 5 秒后按索引中的父目录逐个预热（每目录间隔 0.1 秒），每 30 分钟重新扫描补漏或续热。`_resolve_preview_with_album()` 在缓存命中前先检查目录预热状态，未预热时同步预热后读取缓存；无 `thumb` 的条目仍回退到 `fs/get`。
 
 `UrlCache.resolve()` 维护：
 
@@ -179,7 +181,8 @@ TUI 从核心模块复用 `atomic_write_json()`、`load_config()` 和 `write_sec
 | 图片索引 | `/var/lib/openlist-image-api/index.json` | 图片路径、大小、统计、耗时和错误；重建成功后原子替换。 |
 | 索引 checkpoint | `/var/lib/openlist-image-api/index.checkpoint.json` | 重建中的队列、已访问目录、图片和失败项；配置指纹不匹配或文件损坏时忽略。 |
 | 标签数据 | `/var/lib/openlist-image-api/tags.json` | schema version 1，原子写。 |
-| URL 缓存 | `/var/lib/openlist-image-api/url_cache.json` | `url_cache_size > 0` 时保存 TTL 内的 URL/缩略图；容量为 0 时不写入。 |
+| URL 缓存 | `/var/lib/openlist-image-api/url_cache.sqlite3` | `url_cache_size > 0` 时以 SQLite（`entries(path, saved_at, url, thumb)` + `albums(directory, saved_at)`）保存 TTL 内的 URL/缩略图和相册预热时间，仅写入脏行；容量为 0 时不写入。首次启动会把同目录旧版 `url_cache.json` 导入后重命名为 `url_cache.json.migrated`。 |
+| 设备与未看池 | `/var/lib/openlist-image-api/devices/*.json`、`seen-pool.json` | 共享已看路径池与各设备 cursor；新设备继承 frontier，不会重放已看图片。 |
 | 重建日志 | `/var/lib/openlist-image-api/rebuild.log` | 旧 TUI 后台重建可能留下的日志；当前重建入口在管理页。 |
 
 ### 5.2 当前配置项
@@ -198,8 +201,10 @@ TUI 从核心模块复用 `atomic_write_json()`、`load_config()` 和 `write_sec
 | `directory_display_depth` | `0` | 隐藏路径前 0–64 层。 |
 | `theme` | `dark` | 新浏览器的浏览页缺省主题。 |
 | `grid_gap` | `12` | 瀑布流间距 0–48。 |
-| `url_cache_size` | `0` | 0–8000；安装器生成配置为 4000。 |
-| `url_cache_ttl_seconds` | `7200` | 0–7200 秒。 |
+| `url_cache_size` | `0` | 0–300000；安装器生成配置为 4000，面对数十万张图的大图库可设至接近图片总数。 |
+| `url_cache_ttl_seconds` | `7200` | 0–172800 秒；一刻相册签名缩略图有效期约 48 小时，大图库可设 86400。 |
+| `rate_limits_enabled` | `true` | 布尔；控制 `/download` 与标签投票的按 IP 限流，需要放开限流时设为 `false`。 |
+| `trusted_proxies` | `[]` | 最多 32 项的可信代理 IP/CIDR；仅当直连来源在列表内才采信 `X-Forwarded-For`/`X-Real-IP`。 |
 | `announcement_*` | 关闭/空内容/0 秒 | 标题 ≤120，内容 ≤4000，强制阅读 0–3600 秒。 |
 | `contact_*` | 关闭/空 | 联系按钮、个人/群组各自的文字、跳转链接和图片地址。点击按钮展开/关闭弹层；一行最多两格，宽度按条目数自适应；图片在上文字在下，无图片时只显示文字。 |
 | `maintenance_enabled` | `false` | 维护模式总开关。 |
@@ -365,9 +370,9 @@ POST 请求体：
 ### 8.1 安装产物
 
 ```text
-/opt/openlist-image-api/{install.sh,openlist_image_api.py,openlist_tui.py,VERSION,webui/gallery.html,webui/admin.html}
+/opt/openlist-image-api/{install.sh,openlist_image_api.py,openlist_tui.py,VERSION,webui/gallery.html,webui/admin.html,webui/sw.js,webui/manifest.webmanifest,webui/icon.svg}
 /etc/openlist-image-api/{config.json,admin.token,openlist.token}
-/var/lib/openlist-image-api/{index.json,index.checkpoint.json,tags.json,url_cache.json,rebuild.log}
+/var/lib/openlist-image-api/{index.json,index.checkpoint.json,tags.json,url_cache.sqlite3,seen-pool.json,devices/,rebuild.log}
 /etc/systemd/system/openlist-image-api.service
 /usr/local/bin/openlist-image-api
 ```
@@ -395,13 +400,14 @@ sudo -u openlist-image /usr/bin/python3 \
 
 图片索引请在管理页重建。`/api/status` 的 `index_progress` 包含 `completed`、`queued`、`active`、`failed`、`directory_count`、`image_count`、`elapsed_seconds`、`retry_round` 和 `complete`，可据此区分正常扫描、失败重试和已完成状态；`last_build_duration_seconds` 与 `last_refresh_error` 分别记录最近一次成功耗时和错误。
 
-当 `url_cache_size > 0` 时，URL/缩略图缓存会持久化到 `url_cache.json` 并按 TTL 复用；TUI 菜单 6 的“清理残留与缓存”会删除该文件后重启服务。仅重启服务不会删除持久化缓存。维护菜单中的“全局迁移”会在 `/tmp` 生成 `openlist-image-api-migration-YYYYMMDD-HHMMSS.tar.gz`，包含配置、索引/标签/缓存数据以及空的 token 占位文件，不包含真实令牌。
+当 `url_cache_size > 0` 时，URL/缩略图缓存会持久化到 `url_cache.sqlite3` 并按 TTL 复用；TUI 菜单 6 的“清理残留与缓存”会删除 `url_cache.json`、`url_cache.sqlite3`（含 `-wal`/`-shm`）后重启服务。仅重启服务不会删除持久化缓存。维护菜单中的“全局迁移”会在 `/tmp` 生成 `openlist-image-api-migration-YYYYMMDD-HHMMSS.tar.gz`，包含配置、索引/标签/缓存数据（含 `url_cache.sqlite3`、`seen-pool.json`）以及空的 token 占位文件，不包含真实令牌。
 
 ### 8.3 缓存默认值与迁移
 
 - Python 源码缺省：容量 0，TTL 7200 秒；适用于直接运行且配置缺失时。
 - 安装器生成配置：容量 4000，TTL 7200 秒。
 - 老安装默认值：200/240 或 1000/1800 会迁移到 4000/7200；`grid_scale` 125 仍兼容迁移到 150，但当前前端不读取它。
+- 旧版 `url_cache.json` 在升级后首次启动时自动导入 SQLite 并改名 `url_cache.json.migrated`，不阻塞启动。
 
 ### 8.4 不提供的运维机制
 
