@@ -1900,6 +1900,18 @@ class Application:
             return self.cache.resolve_preview(path, client, refresh=refresh, background=True)
         return self.cache.resolve_preview(path, client, refresh=refresh)
 
+    @classmethod
+    def _prewarm_directories(cls, index: dict[str, Any]) -> list[str]:
+        """Order albums by image count descending so the biggest hit-rate win warms first."""
+        counts: dict[str, int] = {}
+        for image in index.get("images", []):
+            path = str(image.get("path") or "")
+            if not path:
+                continue
+            directory = cls._parent_directory(path)
+            counts[directory] = counts.get(directory, 0) + 1
+        return sorted(counts, key=lambda directory: (-counts[directory], directory))
+
     def start_preview_prewarm(self) -> None:
         """Keep album thumbnail maps warm so browsing never waits on the slow upstream."""
         if not self.config.get("url_cache_size"):
@@ -1910,11 +1922,7 @@ class Application:
             while True:
                 try:
                     index = self.repository.load()
-                    directories = sorted({
-                        self._parent_directory(str(image.get("path") or ""))
-                        for image in index.get("images", [])
-                        if image.get("path")
-                    })
+                    directories = self._prewarm_directories(index)
                     client = OpenListClient(self.config)
                     for directory in directories:
                         if self._album_warmed_recently(directory):

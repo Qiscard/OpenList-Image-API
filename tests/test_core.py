@@ -288,6 +288,18 @@ class UrlCacheConcurrencyTests(unittest.TestCase):
         self.assertEqual(client.list_calls, 1)
         self.assertEqual(client.get_calls, 0)
 
+    def test_prewarm_directories_orders_largest_albums_first(self) -> None:
+        index = {
+            "images": [
+                {"path": "/a/1.jpg"},
+                {"path": "/b/1.jpg"},
+                {"path": "/b/2.jpg"},
+                {"path": "/c/1.jpg"},
+                {"path": "/b/3.jpg"},
+            ]
+        }
+        self.assertEqual(Application._prewarm_directories(index), ["/b", "/a", "/c"])
+
     def test_preview_resolve_fills_missing_thumbnail_without_returning_original(self) -> None:
         class Client:
             def __init__(self) -> None:
