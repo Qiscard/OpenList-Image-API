@@ -300,6 +300,31 @@ class UrlCacheConcurrencyTests(unittest.TestCase):
         }
         self.assertEqual(Application._prewarm_directories(index), ["/b", "/a", "/c"])
 
+    def test_album_preview_refreshes_after_refresh_window(self) -> None:
+        class Client:
+            def __init__(self) -> None:
+                self.list_calls = 0
+
+            def list_album_entries(self, directory: str) -> list[dict[str, object]]:
+                self.list_calls += 1
+                return [{"name": "a.jpg", "is_dir": False, "thumb": "https://example.invalid/thumb/a.jpg"}]
+
+            _safe_thumb = staticmethod(OpenListClient._safe_thumb)
+
+        application = Application.__new__(Application)
+        application.config = {"url_cache_size": 100}
+        application.cache = UrlCache(100, 86400)
+        application._album_inflight = {}
+        application._album_inflight_lock = threading.Lock()
+        application._album_failures = {}
+        application.cache.mark_album_warmed("/album", saved_at=time.time() - 80000)
+        client = Client()
+        self.assertTrue(application.ensure_album_previews("/album", client, max_age=72000))
+        self.assertEqual(client.list_calls, 1)
+        self.assertLess(time.time() - application.cache.album_warmed_at("/album"), 5)
+        self.assertTrue(application.ensure_album_previews("/album", client, max_age=72000))
+        self.assertEqual(client.list_calls, 1)
+
     def test_preview_resolve_fills_missing_thumbnail_without_returning_original(self) -> None:
         class Client:
             def __init__(self) -> None:

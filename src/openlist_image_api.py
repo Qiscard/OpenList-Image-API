@@ -87,6 +87,9 @@ URL_RESOLVE_OPENLIST_TIMEOUT_SECONDS = 45
 ALBUM_LIST_TIMEOUT_SECONDS = 120
 ALBUM_LIST_PAGE_SIZE = 50000
 ALBUM_PREVIEW_TTL_SECONDS = 86400
+# Refresh albums well before their 24h TTL expires so visitors never wait on a
+# synchronous re-list at expiry time.
+ALBUM_PREVIEW_REFRESH_AFTER_SECONDS = 72000
 ALBUM_PREVIEW_FAILURE_BACKOFF_SECONDS = 120
 PREVIEW_PREWARM_SLEEP_SECONDS = 1800
 # A failed fs/get usually means the upstream driver is throttling; retrying in
@@ -1925,9 +1928,11 @@ class Application:
                     directories = self._prewarm_directories(index)
                     client = OpenListClient(self.config)
                     for directory in directories:
-                        if self._album_warmed_recently(directory):
+                        if self._album_warmed_recently(directory, ALBUM_PREVIEW_REFRESH_AFTER_SECONDS):
                             continue
-                        self.ensure_album_previews(directory, client, background=True)
+                        self.ensure_album_previews(
+                            directory, client, background=True, max_age=ALBUM_PREVIEW_REFRESH_AFTER_SECONDS
+                        )
                         time.sleep(0.1)
                 except Exception:
                     logging.debug("preview prewarm cycle skipped", exc_info=True)

@@ -114,7 +114,7 @@ systemd 启动命令：
 
 服务端共享 12 个 URL 解析线程，全局 `fs/get` 并发信号量 4，后台预取/预热信号量 2；OpenList `fs/get` 换链超时 45 秒。批量接口最多接收 50 个有效去重路径，并在 25 秒后为未完成项返回 `url resolve timed out`。超时后上游解析仍继续填缓存，不取消。未索引路径和上游失败按路径返回独立错误。一刻相册单图 `fs/get` 在生产环境常见 15–30 秒，过短客户端超时会把 OpenList 上游请求 cancel，表现为图库空白与大量 502。
 
-由于 BaiduPhoto 驱动每次 `fs/get` 都会遍历整个相册（`limit=1000` 逐页 `listfile` 直到 `HasNextPage=false`），单图换链成本与相册大小成正比（大相册可达 15–60 秒）。`Application.ensure_album_previews()` 以 `OpenListClient.list_album_entries()`（`POST /api/fs/list`，`per_page=50000`，超时 120 秒，不重试）一次取回目录内所有条目自带的签名 `thumb`，经 `UrlCache.remember_many()` 批量写入缓存并记录 `albums` 预热时间（`ALBUM_PREVIEW_TTL_SECONDS=86400`）；同一目录的并发预热由 `_album_inflight` 合并，失败目录退避 120 秒。`command_serve()` 启动 `start_preview_prewarm()` 后台线程，延迟 5 秒后按索引中的父目录逐个预热（每目录间隔 0.1 秒），每 30 分钟重新扫描补漏或续热。`_resolve_preview_with_album()` 在缓存命中前先检查目录预热状态，未预热时同步预热后读取缓存；无 `thumb` 的条目仍回退到 `fs/get`。
+由于 BaiduPhoto 驱动每次 `fs/get` 都会遍历整个相册（`limit=1000` 逐页 `listfile` 直到 `HasNextPage=false`），单图换链成本与相册大小成正比（大相册可达 15–60 秒）。`Application.ensure_album_previews()` 以 `OpenListClient.list_album_entries()`（`POST /api/fs/list`，`per_page=50000`，超时 120 秒，不重试）一次取回目录内所有条目自带的签名 `thumb`，经 `UrlCache.remember_many()` 批量写入缓存并记录 `albums` 预热时间（`ALBUM_PREVIEW_TTL_SECONDS=86400`）；同一目录的并发预热由 `_album_inflight` 合并，失败目录退避 120 秒。`command_serve()` 启动 `start_preview_prewarm()` 后台线程，延迟 5 秒后按索引中的父目录逐个预热（每目录间隔 0.1 秒），每 30 分钟重新扫描补漏，并对预热超过 20 小时（`ALBUM_PREVIEW_REFRESH_AFTER_SECONDS=72000`）的相册提前续热，保证 24 小时 TTL 到期前已换新。`_resolve_preview_with_album()` 在缓存命中前先检查目录预热状态，未预热时同步预热后读取缓存；无 `thumb` 的条目仍回退到 `fs/get`。
 
 `UrlCache.resolve()` 维护：
 
